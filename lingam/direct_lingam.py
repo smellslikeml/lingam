@@ -20,6 +20,8 @@ class DirectLiNGAM(_BaseLiNGAM):
        Journal of Machine Learning Research, 12(Apr): 1225--1248, 2011.
     .. [2] A. Hyvärinen and S. M. Smith. Pairwise likelihood ratios for estimation of non-Gaussian structural eauation models.
        Journal of Machine Learning Research 14:111-152, 2013.
+    .. [3] Scalable Time-Series Causal Discovery with Approximate Causal Ordering.
+       arXiv:2409.05500, 2024.
     """
 
     def __init__(
@@ -46,9 +48,13 @@ class DirectLiNGAM(_BaseLiNGAM):
             * ``-1`` : No prior knowledge is available to know if either of the two cases above (0 or 1) is true.
         apply_prior_knowledge_softly : boolean, optional (default=False)
             If True, apply prior knowledge softly.
-        measure : {'pwling', 'kernel', 'pwling_fast'}, optional (default='pwling')
+        measure : {'pwling', 'kernel', 'pwling_fast', 'pwling_v2'}, optional (default='pwling')
             Measure to evaluate independence: 'pwling' [2]_ or 'kernel' [1]_.
             For fast execution with GPU, 'pwling_fast' can be used (culingam is required).
+            'pwling_v2' uses the precomputed-ordering heuristic [3]_: the entropy
+            statistics are computed once on the standardized data and the working
+            matrix is never residualized, so the order search costs
+            O(m^2 n + m^3) instead of O(m^3 n).
         adaptive_lasso : boolean, optional (default=True)
             If True, prune the adjacency matrix with Adaptive Lasso.
             If False, use ordinary LinearRegression instead.
@@ -96,19 +102,33 @@ class DirectLiNGAM(_BaseLiNGAM):
         U = np.arange(n_features)
         K = []
         X_ = np.copy(X)
+        X_entropies = None
+        X_residual_entropies = None
         if self._measure == "kernel":
             X_ = scale(X_)
+        elif self._measure == "pwling_v2":
+            # Precompute all entropy statistics once on the standardized data.
+            # The working matrix is never residualized afterwards [3]_.
+            X_ = scale(X_)
+            X_entropies = self._precompute_entropies(X_)
+            X_residual_entropies = self._precompute_residual_entropies(X_)
 
         for _ in range(n_features):
             if self._measure == "kernel":
                 m = self._search_causal_order_kernel(X_, U)
             elif self._measure == "pwling_fast":
                 m = self._search_causal_order_gpu(X_.astype(np.float64), U.astype(np.int32))
+            elif self._measure == "pwling_v2":
+                m = self._search_causal_order_v2(U, X_entropies, X_residual_entropies)
             else:
                 m = self._search_causal_order(X_, U)
-            for i in U:
-                if i != m:
-                    X_[:, i] = self._residual(X_[:, i], X_[:, m])
+            if self._measure != "pwling_v2":
+                # For 'pwling_v2', residual/entropy statistics stay fixed at
+                # their values on the original standardized data (the
+                # approximation), so the working matrix is not residualized.
+                for i in U:
+                    if i != m:
+                        X_[:, i] = self._residual(X_[:, i], X_[:, m])
             K.append(m)
             U = U[U != m]
             # Update partial orders
@@ -170,6 +190,111 @@ class DirectLiNGAM(_BaseLiNGAM):
         return (self._entropy(xj_std) + self._entropy(ri_j / np.std(ri_j))) - (
             self._entropy(xi_std) + self._entropy(rj_i / np.std(rj_i))
         )
+
+    def _precompute_entropies(self, X_):
+        """Precompute the entropies of each standardized feature.
+
+        Parameters
+        ----------
+        X_ : array-like, shape (n_samples, n_features)
+            Standardized data, where ``n_samples`` is the number of samples
+            and ``n_features`` is the number of features.
+
+        Returns
+        -------
+        entropies : array-like, shape (n_features,)
+            Entropy of each feature.
+        """
+        n_features = X_.shape[1]
+        entropies = np.zeros(n_features)
+        for i in range(n_features):
+            entropies[i] = self._entropy(X_[:, i])
+        return entropies
+
+    def _precompute_residual_entropies(self, X_):
+        """Precompute the entropies of all pairwise residuals.
+
+        The residual entropies are computed once on the standardized data
+        and stay fixed during the order search [3]_.
+
+        Parameters
+        ----------
+        X_ : array-like, shape (n_samples, n_features)
+            Standardized data, where ``n_samples`` is the number of samples
+            and ``n_features`` is the number of features.
+
+        Returns
+        -------
+        residual_entropies : array-like, shape (n_features, n_features)
+            Entropy of the residual when ``x_i`` is regressed on ``x_j``,
+            at position ``(i, j)``. Diagonal entries are left unset.
+        """
+        n_features = X_.shape[1]
+        residual_entropies = np.zeros((n_features, n_features))
+        for i in range(n_features):
+            for j in range(n_features):
+                if i == j:
+                    continue
+                ri_j = self._residual(X_[:, i], X_[:, j])
+                residual_entropies[i, j] = self._entropy(ri_j / np.std(ri_j))
+        return residual_entropies
+
+    def _diff_mutual_info_v2(self, i, j, X_entropies, X_residual_entropies):
+        """Calculate the difference of the mutual informations from
+        precomputed statistics.
+
+        Parameters
+        ----------
+        i : int
+            Index of the candidate feature.
+        j : int
+            Index of the other feature.
+        X_entropies : array-like, shape (n_features,)
+            Precomputed entropy of each standardized feature.
+        X_residual_entropies : array-like, shape (n_features, n_features)
+            Precomputed entropy of each pairwise residual.
+
+        Returns
+        -------
+        diff_mi : float
+            Difference of the mutual informations between ``x_i`` and ``x_j``.
+        """
+        return (X_entropies[j] + X_residual_entropies[i, j]) - (
+            X_entropies[i] + X_residual_entropies[j, i]
+        )
+
+    def _search_causal_order_v2(self, U, X_entropies, X_residual_entropies):
+        """Search the causal ordering using precomputed entropy statistics.
+
+        The order search reads only the statistics computed once on the
+        standardized data; the working matrix is never residualized [3]_.
+
+        Parameters
+        ----------
+        U : array-like, shape (n_features,)
+            Indices of the features that are not yet ordered.
+        X_entropies : array-like, shape (n_features,)
+            Precomputed entropy of each standardized feature.
+        X_residual_entropies : array-like, shape (n_features, n_features)
+            Precomputed entropy of each pairwise residual.
+
+        Returns
+        -------
+        m : int
+            Index of the most exogenous feature among the candidates in ``U``.
+        """
+        Uc, _ = self._search_candidate(U)
+        if len(Uc) == 1:
+            return Uc[0]
+
+        M_list = []
+        for i in Uc:
+            M = 0
+            for j in U:
+                if i != j:
+                    M += np.min([0, self._diff_mutual_info_v2(i, j, X_entropies, X_residual_entropies)]) ** 2
+            M_list.append(-1.0 * M)
+        return Uc[np.argmax(M_list)]
 
     def _search_candidate(self, U):
         """Search for candidate features"""
